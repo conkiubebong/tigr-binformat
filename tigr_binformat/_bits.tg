@@ -1,4 +1,4 @@
-﻿"""Byte-level primitives over `list[int]` (every element is a byte 0..255).
+"""Byte-level primitives over `list[int]` (every element is a byte 0..255).
 
 Explicit byte order, 64-bit patterns, IEEE 754 binary16/32/64 conversions,
 UTF-8 validation and hexadecimal text. A 64-bit quantity is held in a Tigr
@@ -205,14 +205,18 @@ def wrap_sub64(a: int, b: int) -> int:
 
 
 def wrap_mul64(a: int, b: int) -> int:
-    """`a * b` modulo 2**64 on bit patterns (never traps; shift-and-add, about 64 steps)."""
+    """`a * b` modulo 2**64 on bit patterns (never traps; 16-bit limbs, ten partial products)."""
     result: int = 0
     i: int = 0
-    rest: int = b
-    while i < 64 and rest != 0:
-        if (rest & 1) == 1:
-            result = wrap_add64(result, shl64(a, i))
-        rest = shr64_logical(rest, 1)
+    while i < 4:
+        ai: int = (a >> (16 * i)) & 65535
+        if ai != 0:
+            j: int = 0
+            while i + j < 4:
+                bj: int = (b >> (16 * j)) & 65535
+                if bj != 0:
+                    result = wrap_add64(result, shl64(ai * bj, 16 * (i + j)))
+                j += 1
         i += 1
     return result
 

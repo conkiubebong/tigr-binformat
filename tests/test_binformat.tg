@@ -1,4 +1,4 @@
-﻿# Known-answer tests for tigr-binformat. Run from the repository root:
+# Known-answer tests for tigr-binformat. Run from the repository root:
 #   daomai run --path . tests/test_binformat.tg
 import sys
 import tigr_binformat as bf
@@ -77,6 +77,9 @@ t.check("u64_text_ok letters", not bf.u64_text_ok("12a"))
 t.check("u64_less", bf.u64_less(1, -1) and not bf.u64_less(-1, 1) and bf.u64_less(-2, -1))
 t.eq_int("shl64 wraps", bf.shl64(-1, 63), -9223372036854775807 - 1)
 t.eq_int("shr64_logical", bf.shr64_logical(-1, 1), 9223372036854775807)
+t.eq_int("wrap_mul64", bf.wrap_mul64(2685821657736338717, 123456789012345678), 6168036978559149526)
+t.eq_int("wrap_mul64 min*3", bf.wrap_mul64(-9223372036854775807 - 1, 3), -9223372036854775807 - 1)
+t.eq_int("wrap_sub64", bf.wrap_sub64(-9223372036854775807 - 1, 1), 9223372036854775807)
 t.eq_int("wrap_add64", bf.wrap_add64(9223372036854775807, 1), -9223372036854775807 - 1)
 
 # --- IEEE 754 -----------------------------------------------------------------
