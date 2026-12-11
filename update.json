@@ -1,0 +1,22 @@
+{
+  "name": "tigr-binformat",
+  "description": "Read and write binary data with explicit byte order.",
+  "latest": "v0.1.5",
+  "versions": {
+    "v0.1.5": {
+      "url": "https://github.com/conkiubebong/tigr-binformat/releases/download/v0.1.5/tigr-binformat-v0.1.5.zip",
+      "sha256": "ede1958a424a3a18f74fe689def179fe71b612a1f8b2670420cc3b43e5b48354",
+      "date": "2026-12-11",
+      "dependencies": {
+        "tigr-bytesutil": "v0.1.5"
+      }
+    }
+  },
+  "imports": [
+    "tigr_binformat"
+  ],
+  "verified_targets": [
+    "windows-x64",
+    "linux-x64"
+  ]
+}

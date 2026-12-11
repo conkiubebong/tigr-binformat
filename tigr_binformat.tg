@@ -1,0 +1,261 @@
+# Pure-Tigr protobuf wire-format codec (varint / tag / length-delimited),
+# ported from the Rust `tigr-binformat` crate (which wraps `prost`).
+#
+# VERIFIED WORKING on the real `tigr.exe` (`tigr run`) as of 2026-12-01. See
+# `../README_PURE_TIGR_PORT.md` (if present) or the task report for the full
+# write-up of compiler limitations hit and worked around along the way.
+#
+# BYTES-TYPE WORKAROUND: Tigr's native `bytes` type (crates/tigr_eval,
+# `Value::Bytes`) stores its payload by indexing into the SAME string table
+# as `str` - confirmed by reading crates/tigr_eval/src/lib.rs directly: bytes
+# are "the raw UTF-8 bytes of whatever `str` constructed them" and the code
+# itself documents "`bytes` storage round-trips through a lossy-UTF-8 Rust
+# String". Raw protobuf wire bytes are not valid UTF-8 in general (varint
+# continuation-bit bytes, arbitrary tag bytes), so using `bytes` here would
+# silently corrupt data. This file uses the SAME workaround already
+# established elsewhere in this codebase for exactly this problem (see
+# `ed25519.*` and the Rust `binformat` Tigr binding in
+# crates/tigr_eval/src/lib.rs around line 2609): binary data is represented
+# as a lowercase hex-encoded `str` (two hex chars per byte). Hex digit
+# characters are plain ASCII, so a hex `str` never hits the lossy-UTF-8 path.
+#
+# Wire format reference: https://protobuf.dev/programming-guides/encoding/
+#
+# CONSOLIDATION (2026-12-02 cross-repo duplication audit): the hex<->byte
+# codec and the UTF-8 str<->hex codec below used to be hand-rolled in this
+# file. They were byte-for-byte/algorithm duplicates of logic independently
+# re-derived in tigr-ed25519, tigr-zip, tigr-deflate, and tigr-minidb (hex
+# codec), extracted to `tigr-bytesutil/hexcodec.tg` and
+# `tigr-bytesutil/strbytes.tg`. Both are imported from tigr-bytesutil through
+# TIGR_PATH (the same-directory copies this directory used to hold were
+# deleted in the 2026-12-02 import hygiene pass - two copies of one module in
+# one program collide, E0907). See README.md for how to set TIGR_PATH.
+
+from hexcodec import byte_to_hex, hex_to_byte_at, hex_byte_len
+from strbytes import str_to_hex, hex_to_str
+
+# (This file used to define a local alias for hexcodec's `hex_to_byte_at`
+# under the name hex-byte-at. It was removed in the 2026-12-02 import hygiene
+# pass: tigr-adb and tigr-mmdb each had a different function of that name,
+# and all top-level names must be unique across every module imported into
+# one program. Call `hex_to_byte_at` directly.)
+
+# ---------------------------------------------------------------------------
+# Varint (base-128, little-endian, continuation bit = 0x80 per byte).
+#
+# NOTE: uses a `done`-flag loop rather than `while True:` with `return`
+# inside an `if`/`else` - that pattern hit a real Tigr compiler bug here
+# ("internal compiler error: MIR verification failed ... bb3 is not
+# terminated"), confirmed independently while writing this file.
+# ---------------------------------------------------------------------------
+
+def encode_varint(value: int) -> str:
+    """Encode a non-negative int as a protobuf base-128 varint, hex-encoded."""
+    v = value
+    out = ""
+    done = False
+    while not done:
+        b = v & 0x7f
+        v = v >> 7
+        if v != 0:
+            out = out + byte_to_hex(b | 0x80)
+        else:
+            out = out + byte_to_hex(b)
+            done = True
+    return out
+
+def encode_varint_i32_wire(value: int) -> str:
+    """protobuf/prost plain (non-zigzag) int32 field rule: a negative value is
+    reinterpreted as its 64-bit two's-complement bit pattern and varint-encoded,
+    always taking exactly 10 bytes. Tigr's `int` is itself a trapping 64-bit
+    signed type (confirmed: `1 << 64` traps with 'integer overflow in <<'), so
+    building an explicit 2**64 offset like a naive port would isn't possible -
+    instead each 7-bit group is extracted directly from `value`'s own 64-bit
+    two's-complement bit pattern via arithmetic right shift + mask, which is
+    exact because `&`/`>>` on a negative Tigr int already operate on that
+    same two's-complement pattern."""
+    if value >= 0:
+        return encode_varint(value)
+    out = ""
+    i = 0
+    while i < 9:
+        b = (value >> (7 * i)) & 0x7f
+        out = out + byte_to_hex(b | 0x80)
+        i = i + 1
+    last = (value >> 63) & 0x01
+    out = out + byte_to_hex(last)
+    return out
+
+# Two single-value helpers instead of one multi-value (list) return: the
+# bootstrap ownership checker rejects a `list[int]` value that is rebound
+# across different branches of a loop ("value is owned on some execution
+# paths but not others ... run-time drop flags are not supported yet"), so
+# decoding a varint is split into "how many bytes does it take" and "what's
+# its value" rather than returning e.g. [value, next_pos] as a list.
+
+def varint_len_at(hex_str: str, pos: int) -> int:
+    """Number of bytes the varint starting at byte offset `pos` occupies."""
+    n = 0
+    p = pos
+    done = False
+    while not done:
+        b = hex_to_byte_at(hex_str, p * 2)
+        n = n + 1
+        p = p + 1
+        if (b & 0x80) == 0:
+            done = True
+    return n
+
+def varint_value_at(hex_str: str, pos: int) -> int:
+    """Decoded value of the varint starting at byte offset `pos`."""
+    result = 0
+    shift = 0
+    p = pos
+    done = False
+    while not done:
+        b = hex_to_byte_at(hex_str, p * 2)
+        result = result | ((b & 0x7f) << shift)
+        if (b & 0x80) == 0:
+            done = True
+        else:
+            shift = shift + 7
+            p = p + 1
+    return result
+
+# ---------------------------------------------------------------------------
+# Tag byte: (field_number << 3) | wire_type.
+# ---------------------------------------------------------------------------
+
+WIRE_VARINT: int = 0
+WIRE_LENGTH_DELIMITED: int = 2
+
+def make_tag(field_number: int, wire_type: int) -> int:
+    return (field_number << 3) | wire_type
+
+def encode_tag(field_number: int, wire_type: int) -> str:
+    return encode_varint(make_tag(field_number, wire_type))
+
+# ---------------------------------------------------------------------------
+# Field-level helpers. proto3 scalar-field semantics: a default value
+# (empty string / zero int) is omitted from the wire entirely, matching
+# prost's (and real protobuf's) behavior.
+# ---------------------------------------------------------------------------
+
+def encode_varint_field(field_number: int, value: int) -> str:
+    if value == 0:
+        return ""
+    return encode_tag(field_number, WIRE_VARINT) + encode_varint_i32_wire(value)
+
+def encode_string_field(field_number: int, value: str) -> str:
+    if len(value) == 0:
+        return ""
+    data_hex = str_to_hex(value)
+    data_len = hex_byte_len(data_hex)
+    return encode_tag(field_number, WIRE_LENGTH_DELIMITED) + encode_varint(data_len) + data_hex
+
+# ---------------------------------------------------------------------------
+# Person message: name (str, tag 1), id (int32, tag 2), email (str, tag 3).
+# Mirrors the Rust `tigr-binformat` crate's `Person` (src/messages.rs).
+# ---------------------------------------------------------------------------
+
+class Person:
+    name: str
+    id: int
+    email: str
+
+    def __init__(self, name: str, id: int, email: str):
+        self.name = name
+        self.id = id
+        self.email = email
+
+def person_serialize_to_string(p: Person) -> str:
+    """Mirror of google.protobuf's SerializeToString(): returns a hex-encoded
+    byte string (not text) - same mild naming quirk as real protobuf."""
+    out = ""
+    out = out + encode_string_field(1, p.name)
+    out = out + encode_varint_field(2, p.id)
+    out = out + encode_string_field(3, p.email)
+    return out
+
+# NOTE on error handling: real `google.protobuf`'s ParseFromString() raises on
+# malformed input. This bootstrap-stage Tigr compiler rejects any program
+# that uses `raise`/`try` together with class instances ("owned values") in
+# the same file - unwinding drops aren't implemented yet. This is the EXACT
+# limitation documented in self_hosting/runtime_test.tg's "Bootstrap
+# limitations" comment ("raise/try cannot coexist with class instances in
+# one program"); it was independently reconfirmed here via a real compile
+# error: E0390 "'raise'/'try' in a program that also uses owned values (a
+# 'tracked' value or a class instance) is not supported yet". Since `Person`
+# is a class, this port instead reports validity via
+# `person_wire_is_well_formed()`, a non-raising bounds check callers should
+# run before parsing. This is a real, reportable deviation from the Rust
+# crate's exception-raising behavior, forced by a current compiler
+# limitation - not a design choice.
+
+def person_wire_is_well_formed(hex_str: str) -> bool:
+    """Bounds-check a hex-encoded wire message without raising. Returns
+    False for truncated/malformed input (mirrors ParseFromString() raising,
+    without actually raising - see note above)."""
+    pos = 0
+    total = hex_byte_len(hex_str)
+    while pos < total:
+        vlen = varint_len_at(hex_str, pos)
+        if pos + vlen > total:
+            return False
+        tag_val = varint_value_at(hex_str, pos)
+        pos = pos + vlen
+        wire_type = tag_val & 0x7
+        if wire_type == WIRE_VARINT:
+            if pos >= total:
+                return False
+            vlen2 = varint_len_at(hex_str, pos)
+            if pos + vlen2 > total:
+                return False
+            pos = pos + vlen2
+        elif wire_type == WIRE_LENGTH_DELIMITED:
+            if pos >= total:
+                return False
+            lvlen = varint_len_at(hex_str, pos)
+            if pos + lvlen > total:
+                return False
+            field_len = varint_value_at(hex_str, pos)
+            pos = pos + lvlen
+            if pos + field_len > total:
+                return False
+            pos = pos + field_len
+        else:
+            return False
+    return True
+
+def person_parse_from_string(hex_str: str) -> Person:
+    """Mirror of google.protobuf's ParseFromString(). Assumes
+    `person_wire_is_well_formed(hex_str)` was already checked true by the
+    caller (see the error-handling note above for why this can't raise)."""
+    name = ""
+    id_val = 0
+    email = ""
+    pos = 0
+    total = hex_byte_len(hex_str)
+    while pos < total:
+        vlen = varint_len_at(hex_str, pos)
+        tag_val = varint_value_at(hex_str, pos)
+        pos = pos + vlen
+        field_number = tag_val >> 3
+        wire_type = tag_val & 0x7
+        if wire_type == WIRE_VARINT:
+            vlen2 = varint_len_at(hex_str, pos)
+            v = varint_value_at(hex_str, pos)
+            pos = pos + vlen2
+            if field_number == 2:
+                id_val = v
+        elif wire_type == WIRE_LENGTH_DELIMITED:
+            lvlen = varint_len_at(hex_str, pos)
+            field_len = varint_value_at(hex_str, pos)
+            pos = pos + lvlen
+            field_hex = hex_str[pos * 2:(pos + field_len) * 2]
+            pos = pos + field_len
+            if field_number == 1:
+                name = hex_to_str(field_hex)
+            elif field_number == 3:
+                email = hex_to_str(field_hex)
+    return Person(name, id_val, email)

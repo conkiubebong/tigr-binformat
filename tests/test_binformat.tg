@@ -1,0 +1,76 @@
+# Manual verification driver for the pure-Tigr binformat port.
+#
+# STATUS (2026-12-02 import hygiene pass): this file RUNS and passes.
+#
+#   $env:TIGR_PATH = "<new-repos>\tigr-bytesutil"
+#   tigr run test_binformat.tg
+#
+# History: it never ran before, for two reasons. (1) The original
+# `import binformat` + `binformat.<name>(...)` form is rejected for user
+# modules (E0908) - fixed earlier by switching to `from ... import`. (2)
+# `from binformat import encode_tag` then failed with `E0390:
+# 'binformat.encode_tag' is not supported yet (planned for G2)`. That was
+# recorded as KNOWN_COMPILER_GAPS.md gap #26 and attributed to a class-return
+# plus imported-name combination in person_parse_from_string, but the real
+# cause is simpler: `binformat` is a reserved built-in module name
+# (tigr_cli/src/modloader.rs, DISPATCH_STDLIB_MODULES), so the import never
+# reached this directory's file at all - it resolved to the native module,
+# which has no `encode_tag`. The library file was renamed
+# `tigr_binformat.tg`; nothing else had to change.
+from tigr_binformat import (
+    encode_tag, WIRE_VARINT, WIRE_LENGTH_DELIMITED, encode_varint,
+    str_to_hex, hex_byte_len, encode_varint_i32_wire,
+    Person, person_serialize_to_string, person_parse_from_string,
+    person_wire_is_well_formed,
+)
+
+def hex_to_pretty(h: str) -> str:
+    out = ""
+    i = 0
+    n = len(h)
+    while i < n:
+        if i > 0:
+            out = out + " "
+        out = out + h[i] + h[i + 1]
+        i = i + 2
+    return out
+
+# --- Worked protobuf-doc examples (wire_compat.rs parity) -----------------
+
+# field 1, wire type 0 (varint), value 150 -> documented bytes: 08 96 01
+tag1_varint = encode_tag(1, WIRE_VARINT)
+val150 = encode_varint(150)
+print("varint150_case:", hex_to_pretty(tag1_varint + val150))
+
+# field 2, wire type 2 (length-delimited), value "testing" -> 12 07 74 65 73 74 69 6e 67
+tag2_len = encode_tag(2, WIRE_LENGTH_DELIMITED)
+data_hex = str_to_hex("testing")
+len_hex = encode_varint(hex_byte_len(data_hex))
+print("string_testing_case:", hex_to_pretty(tag2_len + len_hex + data_hex))
+
+# negative int32 -1 at field 1 -> 08 ff ff ff ff ff ff ff ff ff 01 (10-byte varint)
+neg_case = encode_tag(1, WIRE_VARINT) + encode_varint_i32_wire(0 - 1)
+print("negative_one_case:", hex_to_pretty(neg_case))
+
+# --- Person round-trip (matches README example fields) --------------------
+
+p = Person("Ada Lovelace", 1, "ada@example.com")
+encoded = person_serialize_to_string(p)
+print("person_encoded_hex:", hex_to_pretty(encoded))
+
+decoded = person_parse_from_string(encoded)
+print("decoded_name:", decoded.name)
+print("decoded_id:", decoded.id)
+print("decoded_email:", decoded.email)
+
+ok = decoded.name == p.name and decoded.id == p.id and decoded.email == p.email
+print("roundtrip_ok:", ok)
+
+# Truncated input: this port's documented contract (see binformat.tg's
+# "NOTE on error handling") is that person_parse_from_string does NOT
+# raise (raise+class-instance in one program was rejected by the compiler
+# when this was written) - callers must check person_wire_is_well_formed
+# first. Verify that contract instead of a raise that was never going to
+# happen.
+truncated_is_malformed = not person_wire_is_well_formed(encoded[0:6])
+print("truncated_detected_as_malformed:", truncated_is_malformed)
