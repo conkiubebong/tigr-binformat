@@ -1,42 +1,31 @@
-# Module map
+﻿# Module map
 
 ## Capabilities
 
-Install `tigr-binformat` with `daomai install tigr-binformat` and import `tigr_binformat`. Uses `hexcodec` and `strbytes` from `tigr-bytesutil` v0.1.5. The release declares Windows x64 and Linux x64.
+Install `tigr-binformat` with `daomai install tigr-binformat` and import `tigr_binformat`. No dependencies since v0.2.0. Verified on Windows x64 and Linux x64. See the [README example](README.md#example).
 
 | Task | Public API | Source |
 | --- | --- | --- |
-| Encode and read protobuf base-128 varints and plain `int32` values | `encode_varint`, `encode_varint_i32_wire`, `varint_len_at`, `varint_value_at` | `tigr_binformat.tg` |
-| Construct field tags and encode varint or UTF-8 string fields | `make_tag`, `encode_tag`, `encode_varint_field`, `encode_string_field` | `tigr_binformat.tg` |
-| Read or write the bundled `Person` message | `Person`, `person_serialize_to_string`, `person_wire_is_well_formed`, `person_parse_from_string` | `tigr_binformat.tg` |
-
-Wire bytes are represented as lowercase hexadecimal strings. Decoding expects a complete framed input. The checker covers the supported wire types and field lengths for the bundled message.
-
-See the [consumer example](README.md#import).
-
-Generated from the current .tg source tree for **tigr-binformat**.
-
-- Distribution/import identifiers: `tigr_binformat`
+| Read and write integers over byte lists with explicit byte order | `put_u8`, `put_u16_be`, `put_u16_le`, `put_u32_be`, `put_u32_le`, `put_u64_be`, `put_u64_le`, `get_u8`, `get_u16_be`, `get_u16_le`, `get_u32_be`, `get_u32_le`, `get_u64_be`, `get_u64_le`, `get_i8`, `get_i16_be`, `get_i16_le`, `get_i32_be`, `get_i32_le`, `get_i64_be`, `get_i64_le`, `join_u32` | `tigr_binformat/_bits.tg` |
+| 64-bit wrapping arithmetic and unsigned decimal text for bit patterns | `shl64`, `shr64_logical`, `wrap_add64`, `wrap_sub64`, `wrap_mul64`, `u64_less`, `u64_to_text`, `u64_from_text`, `u64_text_ok` | `tigr_binformat/_bits.tg` |
+| IEEE 754 binary16/32/64 bit conversions | `f64_bits`, `f64_from_bits`, `f32_to_bits`, `f32_of_bits`, `f16_to_f64_bits`, `f32_to_f64_bits`, `f64_to_f32_bits_exact`, `f64_to_f16_bits_exact` | `tigr_binformat/_bits.tg` |
+| UTF-8 validation and conversion that keeps NUL | `utf8_valid`, `utf8_encode`, `utf8_decode` | `tigr_binformat/_bits.tg` |
+| Hexadecimal text of byte lists | `bytes_to_hex`, `hex_to_bytes`, `hex_valid` | `tigr_binformat/_bits.tg` |
+| Dynamic value tree shared by the MessagePack and CBOR codecs, with a text notation | `Value`, `ValueResult`, `K_*`, `v_*`, `array_push`, `map_put`, `map_find_str`, `map_get_str`, `as_text`, `text_is_valid`, `value_eq`, `value_to_text`, `value_from_text` | `tigr_binformat/_value.tg` |
+| Version 0.1 hexadecimal-string protobuf helpers and `Person` | `encode_varint`, `encode_varint_i32_wire`, `varint_len_at`, `varint_value_at`, `make_tag`, `encode_tag`, `encode_varint_field`, `encode_string_field`, `Person`, `person_serialize_to_string`, `person_wire_is_well_formed`, `person_parse_from_string`, `byte_to_hex`, `hex_to_byte_at`, `hex_byte_len`, `str_to_hex`, `hex_to_str`, `WIRE_VARINT`, `WIRE_LENGTH_DELIMITED` | `tigr_binformat/_legacy.tg` |
 
 ## Source ownership
 
-- `tigr_binformat.tg`
-
-## Public API
-
-- `tigr_binformat.tg` — `encode_string_field(field_number: int, value: str)`
-- `tigr_binformat.tg` — `encode_tag(field_number: int, wire_type: int)`
-- `tigr_binformat.tg` — `encode_varint_field(field_number: int, value: int)`
-- `tigr_binformat.tg` — `encode_varint_i32_wire(value: int)`
-- `tigr_binformat.tg` — `encode_varint(value: int)`
-- `tigr_binformat.tg` — `make_tag(field_number: int, wire_type: int)`
-- `tigr_binformat.tg` — `person_parse_from_string(hex_str: str)`
-- `tigr_binformat.tg` — `person_serialize_to_string(p: Person)`
-- `tigr_binformat.tg` — `person_wire_is_well_formed(hex_str: str)`
-- `tigr_binformat.tg` — `varint_len_at(hex_str: str, pos: int)`
-- `tigr_binformat.tg` — `varint_value_at(hex_str: str, pos: int)`
+- `tigr_binformat/__init__.tg`: public re-exports
+- `tigr_binformat/_bits.tg`: byte, integer, float, UTF-8, hexadecimal primitives
+- `tigr_binformat/_value.tg`: `Value` tree and notation
+- `tigr_binformat/_legacy.tg`: 0.1 helpers (the hexadecimal and UTF-8 functions formerly imported from `tigr-bytesutil` are defined here)
+- `tests/test_binformat.tg`: known-answer tests
 
 ## Dependencies
 
-- `tigr_binformat.tg` → `hexcodec`
-- `tigr_binformat.tg` → `strbytes`
+None. Version 0.1.x depended on `tigr-bytesutil` (`hexcodec`, `strbytes`); those five helper functions are now local to `_legacy.tg` and keep their names and behavior.
+
+## Consumers
+
+`tigr-protobuf` (v0.2.0), `tigr-msgpack`, `tigr-cbor` import `tigr_binformat`. `DaoMaiViewPhone-Tigr/tools/module-catalog.toml` lists the distribution in its `library-smoke` set; nothing imports it.

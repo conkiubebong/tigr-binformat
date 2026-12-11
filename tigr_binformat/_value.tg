@@ -1,0 +1,486 @@
+﻿"""A dynamic value tree shared by the MessagePack and CBOR codecs.
+
+It models what `rmpv::Value`, `ciborium::Value` and Go `interface{}` decoding
+carry, without losing information a wire format can express: integers over the
+whole range of both formats, floats as raw bits (NaN payloads survive), text as
+bytes (invalid UTF-8 can be carried and detected), byte strings, ordered maps
+with arbitrary keys and repeated keys, MessagePack extension values, CBOR tags
+and CBOR simple values.
+
+Integers: `K_INT` holds any value that fits a signed 64-bit integer. `K_UINT`
+holds 2**63 .. 2**64-1 (the bit pattern is in `i`). `K_NEGBIG` holds the CBOR
+negative integers below -2**63; `i` is the encoded argument `n` and the value is
+`-1 - n` (as unsigned bit pattern, `n` >= 2**63). So one number has exactly one
+representation, and `value_eq` is plain structural equality.
+"""
+
+from ._bits import bytes_to_hex, hex_to_bytes, hex_valid, u64_to_text, u64_from_text, u64_text_ok
+from ._bits import f64_bits, f64_from_bits, f32_to_f64_bits, utf8_encode, utf8_decode, utf8_valid
+from ._bits import wrap_sub64
+
+K_NIL: int = 0
+K_BOOL: int = 1
+K_INT: int = 2
+K_UINT: int = 3
+K_F32: int = 4
+K_F64: int = 5
+K_STR: int = 6
+K_BYTES: int = 7
+K_ARRAY: int = 8
+K_MAP: int = 9
+K_EXT: int = 10
+K_TAG: int = 11
+K_SIMPLE: int = 12
+K_NEGBIG: int = 13
+
+
+class Value:
+    """One node. Which fields are meaningful depends on `kind` (see the module docstring).
+
+    kind    i                              b                 items            keys
+    NIL     -                              -                 -                -
+    BOOL    0 or 1                         -                 -                -
+    INT     the integer                    -                 -                -
+    UINT    bit pattern (value >= 2**63)   -                 -                -
+    NEGBIG  argument n (value = -1 - n)    -                 -                -
+    F32     binary32 bits                  -                 -                -
+    F64     binary64 bits                  -                 -                -
+    STR     -                              UTF-8 bytes       -                -
+    BYTES   -                              the bytes         -                -
+    ARRAY   -                              -                 elements         -
+    MAP     -                              -                 values           keys (same length)
+    EXT     MessagePack type (-128..127)   payload           -                -
+    TAG     tag number (u64 pattern)       -                 [content]        -
+    SIMPLE  simple value number 0..255     -                 -                -
+    """
+
+    kind: int
+    i: int
+    b: list[int]
+    items: list[Value]
+    keys: list[Value]
+
+    def __init__(self, kind: int) -> None:
+        self.kind = kind
+        self.i = 0
+        self.b = _NO_BYTES
+        self.items = _NO_ITEMS
+        self.keys = _NO_ITEMS
+
+
+# Shared empty lists: a scalar node must not pay for three list allocations (about 3x faster
+# to build). They are never appended to: containers get their own lists from `v_array`,
+# `v_map` and `v_tag`, and `array_push` / `map_put` refuse any other kind.
+_NO_BYTES: list[int] = []
+_NO_ITEMS: list[Value] = []
+
+
+def v_nil() -> Value:
+    """The null value (MessagePack nil, CBOR null)."""
+    return Value(K_NIL)
+
+
+def v_bool(flag: bool) -> Value:
+    """A boolean."""
+    v: Value = Value(K_BOOL)
+    if flag:
+        v.i = 1
+    return v
+
+
+def v_int(n: int) -> Value:
+    """A signed integer that fits 64 bits."""
+    v: Value = Value(K_INT)
+    v.i = n
+    return v
+
+
+def v_uint(bits: int) -> Value:
+    """An unsigned 64-bit integer given as its bit pattern (negative `bits` means 2**63 and above)."""
+    if bits >= 0:
+        return v_int(bits)
+    v: Value = Value(K_UINT)
+    v.i = bits
+    return v
+
+
+def v_negbig(arg: int) -> Value:
+    """The CBOR negative integer `-1 - arg` for an unsigned argument pattern; values that fit i64 become `K_INT`."""
+    if arg >= 0:
+        return v_int(-1 - arg)
+    v: Value = Value(K_NEGBIG)
+    v.i = arg
+    return v
+
+
+def v_f64(x: float) -> Value:
+    """A binary64 float."""
+    v: Value = Value(K_F64)
+    v.i = f64_bits(x)
+    return v
+
+
+def v_f64_bits(bits: int) -> Value:
+    """A binary64 float from its 64 bits."""
+    v: Value = Value(K_F64)
+    v.i = bits
+    return v
+
+
+def v_f32_bits(bits: int) -> Value:
+    """A binary32 float from its 32 bits (MessagePack keeps the width)."""
+    v: Value = Value(K_F32)
+    v.i = bits
+    return v
+
+
+def v_str(s: str) -> Value:
+    """A text string; its UTF-8 bytes are stored."""
+    v: Value = Value(K_STR)
+    v.b = utf8_encode(s)
+    return v
+
+
+def v_str_bytes(data: list[int]) -> Value:
+    """A text string from raw bytes. Nothing checks that they are UTF-8: see `utf8_valid`."""
+    v: Value = Value(K_STR)
+    v.b = data
+    return v
+
+
+def v_bytes(data: list[int]) -> Value:
+    """A byte string."""
+    v: Value = Value(K_BYTES)
+    v.b = data
+    return v
+
+
+def v_array() -> Value:
+    """An empty array; add elements with `array_push`."""
+    v: Value = Value(K_ARRAY)
+    v.items = []
+    return v
+
+
+def v_map() -> Value:
+    """An empty ordered map; add entries with `map_put`."""
+    v: Value = Value(K_MAP)
+    v.items = []
+    v.keys = []
+    return v
+
+
+def v_ext(ext_type: int, data: list[int]) -> Value:
+    """A MessagePack extension value (type -128..127, payload bytes)."""
+    v: Value = Value(K_EXT)
+    v.i = ext_type
+    v.b = data
+    return v
+
+
+def v_tag(tag: int, content: Value) -> Value:
+    """A CBOR tagged value; `tag` is the unsigned tag number as a 64-bit pattern."""
+    v: Value = Value(K_TAG)
+    v.i = tag
+    v.items = []
+    v.items.append(content)
+    return v
+
+
+def v_simple(n: int) -> Value:
+    """A CBOR simple value other than false, true and null (0..19 and 23..255)."""
+    v: Value = Value(K_SIMPLE)
+    v.i = n
+    return v
+
+
+def array_push(arr: Value, item: Value) -> None:
+    """Append `item` to an array value (ignored for any other kind)."""
+    if arr.kind == K_ARRAY:
+        arr.items.append(item)
+
+
+def map_put(m: Value, key: Value, item: Value) -> None:
+    """Append an entry to a map value. Keys are not deduplicated: order and repeats are preserved.
+    Ignored for any other kind."""
+    if m.kind == K_MAP:
+        m.keys.append(key)
+        m.items.append(item)
+
+
+def map_find_str(m: Value, name: str) -> int:
+    """Index of the first entry whose key is the text `name`, or -1."""
+    want: list[int] = utf8_encode(name)
+    n: int = len(m.keys)
+    i: int = 0
+    while i < n:
+        k: Value = m.keys[i]
+        if k.kind == K_STR and k.b == want:
+            return i
+        i += 1
+    return -1
+
+
+def map_get_str(m: Value, name: str) -> Value:
+    """The value stored under the text key `name`, or null when absent (see `map_find_str`)."""
+    i: int = map_find_str(m, name)
+    if i < 0:
+        return v_nil()
+    return m.items[i]
+
+
+def as_text(v: Value) -> str:
+    """The text of a `K_STR` value (ill-formed bytes decode as U+FFFD)."""
+    return utf8_decode(v.b)
+
+
+def text_is_valid(v: Value) -> bool:
+    """True when a `K_STR` value holds well-formed UTF-8."""
+    return utf8_valid(v.b)
+
+
+def value_eq(a: Value, b: Value) -> bool:
+    """Structural equality. Floats compare by bit pattern, so NaN equals the same NaN."""
+    if a.kind != b.kind:
+        return False
+    k: int = a.kind
+    if k == K_NIL:
+        return True
+    if k == K_STR or k == K_BYTES:
+        return a.b == b.b
+    if k == K_EXT:
+        return a.i == b.i and a.b == b.b
+    if k == K_ARRAY or k == K_TAG:
+        if k == K_TAG and a.i != b.i:
+            return False
+        if len(a.items) != len(b.items):
+            return False
+        j: int = 0
+        while j < len(a.items):
+            if not value_eq(a.items[j], b.items[j]):
+                return False
+            j += 1
+        return True
+    if k == K_MAP:
+        if len(a.items) != len(b.items):
+            return False
+        j2: int = 0
+        while j2 < len(a.items):
+            if not value_eq(a.keys[j2], b.keys[j2]) or not value_eq(a.items[j2], b.items[j2]):
+                return False
+            j2 += 1
+        return True
+    return a.i == b.i
+
+
+# ---------------------------------------------------------------- notation --
+#
+# One line of space-separated prefix tokens, used by the test suites to compare
+# values across languages and as a debugging dump:
+#   N  T  F            null, true, false
+#   i<dec>             integer in the i64 range        u<dec>  integer 2**63..2**64-1
+#   m<dec>             negative integer -1-<dec>, for values below -2**63
+#   f<8 hex> d<16 hex> binary32 / binary64 bits
+#   s<hex> b<hex>      text / byte string payload (empty payload: just `s`, `b`)
+#   A<n> v1..vn        array     M<n> k1 v1 .. kn vn   map
+#   X<dec> v           CBOR tag  E<dec>:<hex>        MessagePack extension (type, payload)
+#   P<dec>             CBOR simple value
+
+
+def _hex8(n: int) -> str:
+    parts: list[int] = []
+    parts.append((n >> 24) & 255)
+    parts.append((n >> 16) & 255)
+    parts.append((n >> 8) & 255)
+    parts.append(n & 255)
+    return bytes_to_hex(parts)
+
+
+def _hex16(n: int) -> str:
+    parts: list[int] = []
+    shift: int = 56
+    while shift >= 0:
+        parts.append((n >> shift) & 255)
+        shift -= 8
+    return bytes_to_hex(parts)
+
+
+def _notation(v: Value, out: list[str]) -> None:
+    k: int = v.kind
+    if k == K_NIL:
+        out.append("N")
+    elif k == K_BOOL:
+        if v.i == 1:
+            out.append("T")
+        else:
+            out.append("F")
+    elif k == K_INT:
+        out.append("i" + str(v.i))
+    elif k == K_UINT:
+        out.append("u" + u64_to_text(v.i))
+    elif k == K_NEGBIG:
+        out.append("m" + u64_to_text(v.i))
+    elif k == K_F32:
+        out.append("f" + _hex8(v.i))
+    elif k == K_F64:
+        out.append("d" + _hex16(v.i))
+    elif k == K_STR:
+        out.append("s" + bytes_to_hex(v.b))
+    elif k == K_BYTES:
+        out.append("b" + bytes_to_hex(v.b))
+    elif k == K_ARRAY:
+        out.append("A" + str(len(v.items)))
+        j: int = 0
+        while j < len(v.items):
+            _notation(v.items[j], out)
+            j += 1
+    elif k == K_MAP:
+        out.append("M" + str(len(v.items)))
+        j2: int = 0
+        while j2 < len(v.items):
+            _notation(v.keys[j2], out)
+            _notation(v.items[j2], out)
+            j2 += 1
+    elif k == K_EXT:
+        out.append("E" + str(v.i) + ":" + bytes_to_hex(v.b))
+    elif k == K_TAG:
+        out.append("X" + u64_to_text(v.i))
+        _notation(v.items[0], out)
+    else:
+        out.append("P" + str(v.i))
+
+
+def value_to_text(v: Value) -> str:
+    """The notation of a value (see the table above); deterministic and injective."""
+    out: list[str] = []
+    _notation(v, out)
+    return " ".join(out)
+
+
+class _NotationReader:
+    toks: list[str]
+    pos: int
+    ok: bool
+
+    def __init__(self, text: str) -> None:
+        self.toks = text.split(" ")
+        self.pos = 0
+        self.ok = True
+
+    def fail(self) -> Value:
+        self.ok = False
+        return v_nil()
+
+    def next_value(self) -> Value:
+        if self.pos >= len(self.toks):
+            return self.fail()
+        tok: str = self.toks[self.pos]
+        self.pos += 1
+        if len(tok) == 0:
+            return self.fail()
+        c: str = tok[0]
+        rest: str = tok[1:]
+        if c == "N":
+            return v_nil()
+        if c == "T":
+            return v_bool(True)
+        if c == "F":
+            return v_bool(False)
+        if c == "i":
+            if len(rest) > 0 and rest[0] == "-":
+                mag: str = rest[1:]
+                if not u64_text_ok(mag):
+                    return self.fail()
+                bits: int = u64_from_text(mag)
+                if bits < 0 and bits != -9223372036854775807 - 1:
+                    return self.fail()
+                return v_int(wrap_sub64(0, bits))
+            if not u64_text_ok(rest):
+                return self.fail()
+            pbits: int = u64_from_text(rest)
+            if pbits < 0:
+                return self.fail()
+            return v_int(pbits)
+        if c == "u" or c == "m" or c == "X":
+            if not u64_text_ok(rest):
+                return self.fail()
+            nbits: int = u64_from_text(rest)
+            if c == "u":
+                return v_uint(nbits)
+            if c == "m":
+                return v_negbig(nbits)
+            inner: Value = self.next_value()
+            if not self.ok:
+                return v_nil()
+            return v_tag(nbits, inner)
+        if c == "f" or c == "d":
+            if not hex_valid(rest):
+                return self.fail()
+            raw: list[int] = hex_to_bytes(rest)
+            if c == "f" and len(raw) == 4:
+                return v_f32_bits((raw[0] << 24) | (raw[1] << 16) | (raw[2] << 8) | raw[3])
+            if c == "d" and len(raw) == 8:
+                hi: int = (raw[0] << 24) | (raw[1] << 16) | (raw[2] << 8) | raw[3]
+                lo: int = (raw[4] << 24) | (raw[5] << 16) | (raw[6] << 8) | raw[7]
+                if hi >= 2147483648:
+                    hi = hi - 4294967296
+                return v_f64_bits((hi << 32) | lo)
+            return self.fail()
+        if c == "s" or c == "b":
+            if not hex_valid(rest):
+                return self.fail()
+            if c == "s":
+                return v_str_bytes(hex_to_bytes(rest))
+            return v_bytes(hex_to_bytes(rest))
+        if c == "A" or c == "M":
+            if not u64_text_ok(rest):
+                return self.fail()
+            cnt: int = u64_from_text(rest)
+            if cnt < 0 or cnt > len(self.toks):
+                return self.fail()
+            v: Value = v_array()
+            if c == "M":
+                v = v_map()
+            idx: int = 0
+            while idx < cnt:
+                if c == "M":
+                    key: Value = self.next_value()
+                    if not self.ok:
+                        return v_nil()
+                    v.keys.append(key)
+                item: Value = self.next_value()
+                if not self.ok:
+                    return v_nil()
+                v.items.append(item)
+                idx += 1
+            return v
+        if c == "E":
+            parts: list[str] = rest.split(":")
+            if len(parts) != 2 or not hex_valid(parts[1]):
+                return self.fail()
+            return v_ext(int(parts[0]), hex_to_bytes(parts[1]))
+        if c == "P":
+            return v_simple(int(rest))
+        return self.fail()
+
+
+class ValueResult:
+    """`ok` is False when the text was not valid notation; `value` is then null."""
+
+    ok: bool
+    value: Value
+
+    def __init__(self) -> None:
+        self.ok = False
+        self.value = v_nil()
+
+
+def value_from_text(text: str) -> ValueResult:
+    """Parse the notation back into a value (the whole text must be one value)."""
+    r: ValueResult = ValueResult()
+    p: _NotationReader = _NotationReader(text)
+    v: Value = p.next_value()
+    if p.ok and p.pos == len(p.toks):
+        r.ok = True
+        r.value = v
+    return r

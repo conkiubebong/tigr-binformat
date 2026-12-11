@@ -1,87 +1,78 @@
 # tigr-binformat
 
-Encode protobuf wire primitives and the bundled `Person` message as lowercase hexadecimal strings.
+Byte-level building blocks for binary formats in Tigr, over byte lists (`list[int]`, each element 0..255):
+integers with explicit byte order, 64-bit patterns, IEEE 754 half/single/double conversions, strict UTF-8,
+hexadecimal text, and a dynamic value tree (`Value`) that the MessagePack and CBOR codecs share. The 0.1
+hexadecimal-string protobuf helpers and the `Person` example are kept for compatibility.
+
+Version 0.2.0 has no dependencies (0.1 needed `tigr-bytesutil`).
 
 ## Capabilities
 
-Install `tigr-binformat` with `daomai install tigr-binformat` and import `tigr_binformat`. Uses `hexcodec` and `strbytes` from `tigr-bytesutil` v0.1.5. The release declares Windows x64 and Linux x64.
+Install with `daomai install tigr-binformat` and import `tigr_binformat`. Verified on Windows x64 and Linux x64.
 
-| Task | Public API | Source |
-| --- | --- | --- |
-| Encode and read protobuf base-128 varints and plain `int32` values | `encode_varint`, `encode_varint_i32_wire`, `varint_len_at`, `varint_value_at` | `tigr_binformat.tg` |
-| Construct field tags and encode varint or UTF-8 string fields | `make_tag`, `encode_tag`, `encode_varint_field`, `encode_string_field` | `tigr_binformat.tg` |
-| Read or write the bundled `Person` message | `Person`, `person_serialize_to_string`, `person_wire_is_well_formed`, `person_parse_from_string` | `tigr_binformat.tg` |
+| Task | Public API |
+| --- | --- |
+| Write and read 8/16/32/64-bit integers, big- and little-endian, signed and unsigned | `put_u8`, `put_u16_be/le`, `put_u32_be/le`, `put_u64_be/le`, `get_u8`, `get_u16_be/le`, `get_u32_be/le`, `get_u64_be/le`, `get_i8`, `get_i16_be/le`, `get_i32_be/le`, `get_i64_be/le` |
+| Compute with 64-bit patterns without trapping; print and parse them as unsigned | `shl64`, `shr64_logical`, `wrap_add64`, `wrap_sub64`, `wrap_mul64`, `u64_less`, `u64_to_text`, `u64_from_text`, `u64_text_ok`, `join_u32` |
+| Convert between floats and their IEEE bits; widen half and single exactly; test exact narrowing | `f64_bits`, `f64_from_bits`, `f32_to_bits`, `f32_of_bits`, `f16_to_f64_bits`, `f32_to_f64_bits`, `f64_to_f16_bits_exact`, `f64_to_f32_bits_exact` |
+| Validate and convert UTF-8, keeping NUL | `utf8_valid`, `utf8_encode`, `utf8_decode` |
+| Hexadecimal text | `bytes_to_hex`, `hex_to_bytes`, `hex_valid` |
+| Build, compare and print dynamic values | `Value`, `v_nil`, `v_bool`, `v_int`, `v_uint`, `v_negbig`, `v_f64`, `v_f64_bits`, `v_f32_bits`, `v_str`, `v_str_bytes`, `v_bytes`, `v_array`, `v_map`, `v_ext`, `v_tag`, `v_simple`, `array_push`, `map_put`, `map_get_str`, `value_eq`, `value_to_text`, `value_from_text` |
+| 0.1 helpers | `encode_varint`, `encode_varint_i32_wire`, `varint_len_at`, `varint_value_at`, `make_tag`, `encode_tag`, `encode_varint_field`, `encode_string_field`, `Person`, `person_*`, `byte_to_hex`, `hex_to_byte_at`, `hex_byte_len`, `str_to_hex`, `hex_to_str` |
 
-Wire bytes are represented as lowercase hexadecimal strings. Decoding expects a complete framed input. The checker covers the supported wire types and field lengths for the bundled message.
-
-## Install
-
-Run from the consumer project's directory.
-
-```sh
-daomai install tigr-bytesutil-0.1.5
-daomai install tigr-binformat
-```
-
-You can also pass the ZIP URL from the [latest release](https://github.com/conkiubebong/tigr-binformat/releases/latest) to `daomai install`.
-
-## Import
-
-Save as `app.tg` and run `daomai run app.tg` after installation.
+## Example
 
 ```tigr
-from tigr_binformat import Person, person_parse_from_string, person_serialize_to_string
+import tigr_binformat as bf
 
-message = Person("Ada", 1, "")
-encoded = person_serialize_to_string(message)
-decoded = person_parse_from_string(encoded)
-assert decoded.name == "Ada" and decoded.id == 1
-print(encoded)
+out = []
+bf.put_u32_be(out, 305419896)
+bf.put_u16_le(out, 4660)
+print(bf.bytes_to_hex(out))                      # 123456783412
+
+# 1.5 as binary64, and the shortest IEEE width that holds a value exactly
+bits = bf.f64_bits(1.5)
+assert bf.f64_to_f16_bits_exact(bits) == 15872   # fits binary16
+assert bf.f64_to_f16_bits_exact(bf.f64_bits(1.1)) == -1
+
+v = bf.v_map()
+bf.map_put(v, bf.v_str("id"), bf.v_uint(-1))     # 2**64-1
+print(bf.value_to_text(v))                       # M1 s6964 u18446744073709551615
 ```
 
-The example prints `0a034164611001`. The distribution exposes `tigr_binformat.tg` as `tigr_binformat`. It uses `hexcodec` and `strbytes` from `tigr-bytesutil`.
+## Design
+
+* **Byte lists, explicit order.** Every reader takes `(data, pos)` and every writer appends to a list; the
+  caller checks `pos + width <= len(data)`. No hidden cursor, no exceptions.
+* **64-bit patterns.** `int` is signed 64-bit and `<<` traps on overflow. The `wrap_*`/`shl64` functions are
+  pure integer code (no fixed-width types), so they also work in the Linux native pipeline.
+* **One value per number.** `K_INT` holds anything that fits `i64`; `K_UINT` holds 2**63..2**64-1 as a bit
+  pattern; `K_NEGBIG` holds CBOR's negative integers below -2**63. Floats are stored as bits (`K_F32`,
+  `K_F64`), so NaN payloads and -0.0 survive. Text is stored as bytes (`K_STR`), so a decoder can carry ill-formed
+  UTF-8 and the application decides (`text_is_valid`). Maps are ordered pair lists; repeats are kept.
+* **Build values with the `v_*` constructors.** Scalar nodes share empty lists to be three times cheaper to
+  create; `array_push` and `map_put` ignore any value that is not an array or map.
+* **Notation.** `value_to_text` writes one line of prefix tokens (`N T F i<dec> u<dec> m<dec> f<hex> d<hex>
+  s<hex> b<hex> A<n> M<n> X<tag> E<type>:<hex> P<n>`), deterministic and invertible by `value_from_text`. The
+  differential tests of the codecs use it to compare Tigr with Rust and Go values.
 
 ## Test
 
-From this repository, check out any dependency repos beside it and run the release-profile test.
-
 ```sh
-daomai build tests/test_binformat.tg --path . --path ../tigr-bytesutil --path ../tigr-bytesutil/bytes_utils/exports --release -o module-test
-./module-test
+daomai run --path . tests/test_binformat.tg      # 82 checks
 ```
 
-On Windows use `module-test.exe` for the output and executable. Verified native hosts: windows-x64, linux-x64.
+Linux x64: the same test cross-built with `--target linux-x64` passes in WSL Debian.
 
-## Metadata and license
+## Migration from 0.1
 
-[update.json](update.json) records the release ZIP, SHA-256, public imports and dependencies.
+No name was removed or changed. The module is now a package (`tigr_binformat/__init__.tg`); the import name is
+unchanged. The five functions that used to come from `tigr-bytesutil` (`byte_to_hex`, `hex_to_byte_at`,
+`hex_byte_len`, `str_to_hex`, `hex_to_str`) are defined in this module with the same behavior, so the
+dependency on `tigr-bytesutil` is gone. For real protobuf messages use `tigr-protobuf`.
 
-[LICENSE](LICENSE)
+## Origin
 
-## API reference
-
-Import each symbol with `from tigr_binformat import <name>`. Offsets in the varint readers count bytes, even though the input strings use two hexadecimal characters per byte.
-
-| API | Behavior |
-| --- | --- |
-| `encode_varint(value)` | Encode a nonnegative integer as a protobuf base-128 varint. |
-| `encode_varint_i32_wire(value)` | Encode a plain protobuf `int32`, including the 10-byte encoding for negative values. |
-| `varint_len_at(hex_str, pos)` | Count the bytes of a complete varint starting at `pos`. |
-| `varint_value_at(hex_str, pos)` | Decode a complete varint starting at `pos`. |
-| `WIRE_VARINT`, `WIRE_LENGTH_DELIMITED` | Wire type constants `0` and `2`. |
-| `make_tag(field_number, wire_type)` | Pack a valid protobuf field number and wire type into an integer tag. |
-| `encode_tag(field_number, wire_type)` | Encode the packed tag as a varint. |
-| `encode_varint_field(field_number, value)` | Encode a tag and plain `int32` value, omitting the field when the value is zero. |
-| `encode_string_field(field_number, value)` | Encode a tag, UTF-8 byte length and UTF-8 payload, omitting an empty string. |
-| `Person(name, id, email)` | Hold the bundled schema's fields `name` (1), `id` (2) and `email` (3). |
-| `person_serialize_to_string(p)` | Serialize the supported `Person` fields to hex-encoded wire bytes. |
-| `person_wire_is_well_formed(hex_str)` | Check supported wire types and field lengths for already framed input. |
-| `person_parse_from_string(hex_str)` | Decode the supported fields from a trusted, complete wire message. Missing fields retain their empty or zero defaults. |
-
-Pass complete lowercase hexadecimal input. The varint readers expect a terminating byte. The message checker does not validate raw hex or arbitrary untrusted protobuf input.
-
-
-## Module map
-
-See [MODULE_MAP.md](MODULE_MAP.md) for source ownership, public API signatures and import/dependency edges.
-
+Written for this repository from the IEEE 754, RFC 3629 (UTF-8) and protobuf encoding specifications. No third-party
+code. Licensed under [MIT](LICENSE). See [MODULE_MAP.md](MODULE_MAP.md).

@@ -1,76 +1,171 @@
-# Manual verification driver for the pure-Tigr binformat port.
-#
-# STATUS (2026-12-02 import hygiene pass): this file RUNS and passes.
-#
-#   $env:TIGR_PATH = "<new-repos>\tigr-bytesutil"
-#   tigr run test_binformat.tg
-#
-# History: it never ran before, for two reasons. (1) The original
-# `import binformat` + `binformat.<name>(...)` form is rejected for user
-# modules (E0908) - fixed earlier by switching to `from ... import`. (2)
-# `from binformat import encode_tag` then failed with `E0390:
-# 'binformat.encode_tag' is not supported yet (planned for G2)`. That was
-# recorded as KNOWN_COMPILER_GAPS.md gap #26 and attributed to a class-return
-# plus imported-name combination in person_parse_from_string, but the real
-# cause is simpler: `binformat` is a reserved built-in module name
-# (tigr_cli/src/modloader.rs, DISPATCH_STDLIB_MODULES), so the import never
-# reached this directory's file at all - it resolved to the native module,
-# which has no `encode_tag`. The library file was renamed
-# `tigr_binformat.tg`; nothing else had to change.
-from tigr_binformat import (
-    encode_tag, WIRE_VARINT, WIRE_LENGTH_DELIMITED, encode_varint,
-    str_to_hex, hex_byte_len, encode_varint_i32_wire,
-    Person, person_serialize_to_string, person_parse_from_string,
-    person_wire_is_well_formed,
-)
+﻿# Known-answer tests for tigr-binformat. Run from the repository root:
+#   daomai run --path . tests/test_binformat.tg
+import sys
+import tigr_binformat as bf
+from tigr_binformat import Person, person_serialize_to_string, person_parse_from_string, person_wire_is_well_formed
+from tigr_binformat import encode_varint, encode_varint_i32_wire, encode_tag, str_to_hex, hex_to_str, hex_byte_len
+from tigr_binformat import WIRE_VARINT, WIRE_LENGTH_DELIMITED
 
-def hex_to_pretty(h: str) -> str:
-    out = ""
-    i = 0
-    n = len(h)
-    while i < n:
-        if i > 0:
-            out = out + " "
-        out = out + h[i] + h[i + 1]
-        i = i + 2
-    return out
 
-# --- Worked protobuf-doc examples (wire_compat.rs parity) -----------------
+class T:
+    passed: int
+    failed: int
 
-# field 1, wire type 0 (varint), value 150 -> documented bytes: 08 96 01
-tag1_varint = encode_tag(1, WIRE_VARINT)
-val150 = encode_varint(150)
-print("varint150_case:", hex_to_pretty(tag1_varint + val150))
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
 
-# field 2, wire type 2 (length-delimited), value "testing" -> 12 07 74 65 73 74 69 6e 67
-tag2_len = encode_tag(2, WIRE_LENGTH_DELIMITED)
-data_hex = str_to_hex("testing")
-len_hex = encode_varint(hex_byte_len(data_hex))
-print("string_testing_case:", hex_to_pretty(tag2_len + len_hex + data_hex))
+    def check(self, name: str, cond: bool) -> None:
+        if cond:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name)
 
-# negative int32 -1 at field 1 -> 08 ff ff ff ff ff ff ff ff ff 01 (10-byte varint)
-neg_case = encode_tag(1, WIRE_VARINT) + encode_varint_i32_wire(0 - 1)
-print("negative_one_case:", hex_to_pretty(neg_case))
+    def eq_hex(self, name: str, got: list[int], want: str) -> None:
+        h: str = bf.bytes_to_hex(got)
+        if h == want:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name + " got=" + h + " want=" + want)
 
-# --- Person round-trip (matches README example fields) --------------------
+    def eq_int(self, name: str, got: int, want: int) -> None:
+        if got == want:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name + " got=" + str(got) + " want=" + str(want))
 
-p = Person("Ada Lovelace", 1, "ada@example.com")
-encoded = person_serialize_to_string(p)
-print("person_encoded_hex:", hex_to_pretty(encoded))
+    def eq_str(self, name: str, got: str, want: str) -> None:
+        if got == want:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name + " got=" + got + " want=" + want)
 
-decoded = person_parse_from_string(encoded)
-print("decoded_name:", decoded.name)
-print("decoded_id:", decoded.id)
-print("decoded_email:", decoded.email)
 
-ok = decoded.name == p.name and decoded.id == p.id and decoded.email == p.email
-print("roundtrip_ok:", ok)
+t: T = T()
 
-# Truncated input: this port's documented contract (see binformat.tg's
-# "NOTE on error handling") is that person_parse_from_string does NOT
-# raise (raise+class-instance in one program was rejected by the compiler
-# when this was written) - callers must check person_wire_is_well_formed
-# first. Verify that contract instead of a raise that was never going to
-# happen.
-truncated_is_malformed = not person_wire_is_well_formed(encoded[0:6])
-print("truncated_detected_as_malformed:", truncated_is_malformed)
+# --- explicit byte order -----------------------------------------------------
+out: list[int] = []
+bf.put_u16_be(out, 4660)
+bf.put_u16_le(out, 4660)
+bf.put_u32_be(out, 305419896)
+bf.put_u32_le(out, 305419896)
+bf.put_u64_be(out, 81985529216486895)
+bf.put_u64_le(out, 81985529216486895)
+t.eq_hex("put", out, "123434121234567878563412" + "0123456789abcdef" + "efcdab8967452301")
+t.eq_int("get_u16_be", bf.get_u16_be(out, 0), 4660)
+t.eq_int("get_u16_le", bf.get_u16_le(out, 2), 4660)
+t.eq_int("get_u32_be", bf.get_u32_be(out, 4), 305419896)
+t.eq_int("get_u32_le", bf.get_u32_le(out, 8), 305419896)
+t.eq_int("get_u64_be", bf.get_u64_be(out, 12), 81985529216486895)
+t.eq_int("get_u64_le", bf.get_u64_le(out, 20), 81985529216486895)
+neg: list[int] = bf.hex_to_bytes("ffffffffffffff80")
+t.eq_int("get_i64_be", bf.get_i64_be(neg, 0), -128)
+t.eq_int("get_i32_be", bf.get_i32_be(neg, 0), -1)
+t.eq_int("get_i16_be", bf.get_i16_be(neg, 6), 128 - 256)
+t.eq_int("get_i8", bf.get_i8(neg, 7), -128)
+t.eq_int("get_u64 high bit", bf.get_u64_be(bf.hex_to_bytes("8000000000000000"), 0), -9223372036854775807 - 1)
+t.eq_str("u64_to_text max", bf.u64_to_text(-1), "18446744073709551615")
+t.eq_str("u64_to_text 2^63", bf.u64_to_text(-9223372036854775807 - 1), "9223372036854775808")
+t.eq_int("u64_from_text max", bf.u64_from_text("18446744073709551615"), -1)
+t.check("u64_text_ok overflow", not bf.u64_text_ok("18446744073709551616"))
+t.check("u64_text_ok empty", not bf.u64_text_ok(""))
+t.check("u64_text_ok letters", not bf.u64_text_ok("12a"))
+t.check("u64_less", bf.u64_less(1, -1) and not bf.u64_less(-1, 1) and bf.u64_less(-2, -1))
+t.eq_int("shl64 wraps", bf.shl64(-1, 63), -9223372036854775807 - 1)
+t.eq_int("shr64_logical", bf.shr64_logical(-1, 1), 9223372036854775807)
+t.eq_int("wrap_add64", bf.wrap_add64(9223372036854775807, 1), -9223372036854775807 - 1)
+
+# --- IEEE 754 -----------------------------------------------------------------
+t.eq_int("f64 roundtrip", bf.f64_bits(bf.f64_from_bits(4609434218613702656)), 4609434218613702656)
+t.eq_int("f32 1.5", bf.f32_to_bits(bf.f64_from_bits(4609434218613702656)), 1069547520)
+t.eq_int("f16 1.0 widen", bf.f16_to_f64_bits(15360), (4607182418800017408))
+t.eq_int("f16 -2.0 widen", bf.f16_to_f64_bits(49152), (-4611686018427387904))
+t.eq_int("f16 max widen", bf.f16_to_f64_bits(31743), (4679235614791434240))
+t.eq_int("f16 min subnormal", bf.f16_to_f64_bits(1), (4499096027743125504))
+t.eq_int("f16 inf", bf.f16_to_f64_bits(31744), 9218868437227405312)
+t.eq_int("f16 nan", bf.f16_to_f64_bits(32256), 9221120237041090560)
+t.eq_int("f32 min subnormal widen", bf.f32_to_f64_bits(1), (3936146074321813504))
+t.eq_int("f32 max widen", bf.f32_to_f64_bits(2139095039), (5183643170566569984))
+t.eq_int("exact f16 of 1.0", bf.f64_to_f16_bits_exact((4607182418800017408)), 15360)
+t.eq_int("exact f16 of 65504", bf.f64_to_f16_bits_exact((4679235614791434240)), 31743)
+t.eq_int("exact f16 of 1e5 fails", bf.f64_to_f16_bits_exact((4681608360884174848)), -1)
+t.eq_int("exact f16 of 1.1 fails", bf.f64_to_f16_bits_exact((4607632778762754458)), -1)
+t.eq_int("exact f32 of 1e5", bf.f64_to_f32_bits_exact((4681608360884174848)), 1203982336)
+t.eq_int("exact f32 of 1.1 fails", bf.f64_to_f32_bits_exact((4607632778762754458)), -1)
+t.eq_int("exact f16 of -0.0", bf.f64_to_f16_bits_exact(-9223372036854775807 - 1), 32768)
+t.eq_int("exact f16 of nan", bf.f64_to_f16_bits_exact(9221120237041090560), 32256)
+t.eq_int("exact f16 of nan payload fails", bf.f64_to_f16_bits_exact(9221120237041090561), -1)
+
+# --- UTF-8 (RFC 3629) ----------------------------------------------------------
+t.check("utf8 ascii", bf.utf8_valid(bf.hex_to_bytes("48656c6c6f")))
+t.check("utf8 empty", bf.utf8_valid([]))
+t.check("utf8 2 byte", bf.utf8_valid(bf.hex_to_bytes("c3a9")))
+t.check("utf8 4 byte", bf.utf8_valid(bf.hex_to_bytes("f09f9880")))
+t.check("utf8 U+10FFFF", bf.utf8_valid(bf.hex_to_bytes("f48fbfbf")))
+t.check("utf8 overlong 2", not bf.utf8_valid(bf.hex_to_bytes("c0af")))
+t.check("utf8 overlong 3", not bf.utf8_valid(bf.hex_to_bytes("e080af")))
+t.check("utf8 overlong 4", not bf.utf8_valid(bf.hex_to_bytes("f08080af")))
+t.check("utf8 surrogate", not bf.utf8_valid(bf.hex_to_bytes("eda080")))
+t.check("utf8 above 10FFFF", not bf.utf8_valid(bf.hex_to_bytes("f4908080")))
+t.check("utf8 f5", not bf.utf8_valid(bf.hex_to_bytes("f5808080")))
+t.check("utf8 truncated", not bf.utf8_valid(bf.hex_to_bytes("e282")))
+t.check("utf8 stray continuation", not bf.utf8_valid(bf.hex_to_bytes("80")))
+t.check("utf8 ff", not bf.utf8_valid(bf.hex_to_bytes("ff")))
+s: str = "a" + chr(0) + "b" + chr(233) + chr(128512)
+enc: list[int] = bf.utf8_encode(s)
+t.eq_hex("utf8_encode keeps NUL", enc, "610062c3a9f09f9880")
+t.eq_int("utf8_decode keeps NUL", len(bf.utf8_decode(enc)), 5)
+t.check("utf8 roundtrip", bf.utf8_decode(enc) == s)
+t.eq_int("utf8_decode ill-formed", ord(bf.utf8_decode(bf.hex_to_bytes("ff"))[0]), 65533)
+
+# --- hex --------------------------------------------------------------------------
+t.check("hex_valid", bf.hex_valid("00ffAB") and not bf.hex_valid("0") and not bf.hex_valid("zz"))
+t.eq_hex("hex_to_bytes upper", bf.hex_to_bytes("00FFab"), "00ffab")
+
+# --- value tree ---------------------------------------------------------------------
+m: bf.Value = bf.v_map()
+bf.map_put(m, bf.v_str("k"), bf.v_uint(-1))
+bf.map_put(m, bf.v_int(-9223372036854775807 - 1), bf.v_ext(-1, [1, 2]))
+a: bf.Value = bf.v_array()
+bf.array_push(a, bf.v_f64_bits(4609434218613702656))
+bf.array_push(a, bf.v_negbig(-1))
+bf.array_push(a, bf.v_tag(5, bf.v_bytes([])))
+bf.array_push(a, bf.v_f32_bits(1069547520))
+bf.array_push(a, bf.v_simple(23))
+bf.map_put(m, bf.v_nil(), a)
+text: str = bf.value_to_text(m)
+t.eq_str("notation", text, "M3 s6b u18446744073709551615 i-9223372036854775808 E-1:0102 N A5 d3ff8000000000000 m18446744073709551615 X5 b f3fc00000 P23")
+r: bf.ValueResult = bf.value_from_text(text)
+t.check("notation parses", r.ok)
+t.check("notation roundtrip eq", bf.value_eq(m, r.value))
+t.eq_str("notation roundtrip text", bf.value_to_text(r.value), text)
+t.check("notation rejects junk", not bf.value_from_text("A2 N").ok)
+t.check("notation rejects trailing", not bf.value_from_text("N N").ok)
+t.check("notation rejects bad hex", not bf.value_from_text("sxyz").ok)
+t.check("v_uint small is int", bf.v_uint(5).kind == bf.K_INT)
+t.check("v_negbig small is int", bf.v_negbig(0).kind == bf.K_INT and bf.v_negbig(0).i == -1)
+t.eq_str("map_get_str", bf.as_text(bf.map_get_str(bf.value_from_text("M1 s6b s7631").value, "k")), "v1")
+t.check("map_get_str absent", bf.map_get_str(m, "zz").kind == bf.K_NIL)
+t.check("NaN equals itself by bits", bf.value_eq(bf.v_f64_bits(9221120237041090561), bf.v_f64_bits(9221120237041090561)))
+t.check("-0.0 differs from 0.0", not bf.value_eq(bf.v_f64_bits(0), bf.v_f64_bits(-9223372036854775807 - 1)))
+
+# --- legacy hexadecimal-string helpers (tigr-binformat 0.1.x behaviour) -------------------
+t.eq_str("legacy varint 150", encode_tag(1, WIRE_VARINT) + encode_varint(150), "089601")
+t.eq_str("legacy string", encode_tag(2, WIRE_LENGTH_DELIMITED) + encode_varint(7) + str_to_hex("testing"), "120774657374696e67")
+t.eq_str("legacy negative int32", encode_tag(1, WIRE_VARINT) + encode_varint_i32_wire(-1), "08ffffffffffffffffff01")
+p: Person = Person("Ada", 1, "")
+e: str = person_serialize_to_string(p)
+t.eq_str("legacy person", e, "0a034164611001")
+d: Person = person_parse_from_string(e)
+t.check("legacy person roundtrip", d.name == "Ada" and d.id == 1 and d.email == "")
+t.check("legacy truncated", not person_wire_is_well_formed(e[0:6]))
+t.eq_str("legacy hex_to_str", hex_to_str(str_to_hex("h" + chr(233) + chr(128512))), "h" + chr(233) + chr(128512))
+t.eq_int("legacy hex_byte_len", hex_byte_len("0a03"), 2)
+
+print("tigr-binformat: passed=" + str(t.passed) + " failed=" + str(t.failed))
+if t.failed != 0:
+    sys.exit(1)
