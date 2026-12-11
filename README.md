@@ -2,6 +2,18 @@
 
 Encode protobuf wire primitives and the bundled `Person` message as lowercase hexadecimal strings.
 
+## Capabilities
+
+Install `tigr-binformat` with `daomai install tigr-binformat` and import `tigr_binformat`. Uses `hexcodec` and `strbytes` from `tigr-bytesutil` v0.1.5. The release declares Windows x64 and Linux x64.
+
+| Task | Public API | Source |
+| --- | --- | --- |
+| Encode and read protobuf base-128 varints and plain `int32` values | `encode_varint`, `encode_varint_i32_wire`, `varint_len_at`, `varint_value_at` | `tigr_binformat.tg` |
+| Construct field tags and encode varint or UTF-8 string fields | `make_tag`, `encode_tag`, `encode_varint_field`, `encode_string_field` | `tigr_binformat.tg` |
+| Read or write the bundled `Person` message | `Person`, `person_serialize_to_string`, `person_wire_is_well_formed`, `person_parse_from_string` | `tigr_binformat.tg` |
+
+Wire bytes are represented as lowercase hexadecimal strings. Decoding expects a complete framed input. The checker covers the supported wire types and field lengths for the bundled message.
+
 ## Install
 
 Run from the consumer project's directory.
